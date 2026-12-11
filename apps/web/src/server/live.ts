@@ -34,7 +34,12 @@ export class LiveHub {
   readonly health = new Map<string, Map<string, SessionState["health"][number]>>();
   /** Text messages per session. In memory only: gone when the session ends or the server restarts. */
   readonly chat = new Map<string, { seq: number; messages: ChatMessage[] }>();
+  /** When someone was last in each session's room (entered, joined or reported). */
+  readonly seen = new Map<string, number>();
 }
+
+/** A session nobody has been in for this long is left over: the next host gets a fresh one. */
+export const EMPTY_ROOM_MS = 10 * 60_000;
 
 /**
  * Live session state: who is in the room, and whether a recording is running.
@@ -51,6 +56,7 @@ export class LiveService {
   private onStopped: (recordingId: string) => void | Promise<void>;
   private beforeRecording: ((sessionId: string) => Promise<void>) | undefined;
   private now: () => number;
+  private startedAt: number;
 
   constructor(
     private db: Db,
@@ -66,6 +72,20 @@ export class LiveService {
     this.now = opts.now ?? Date.now;
     this.onStopped = opts.onStopped ?? (() => {});
     this.hub = opts.hub ?? new LiveHub();
+    this.startedAt = this.now();
+  }
+
+  markSeen(sessionId: string) {
+    this.hub.seen.set(sessionId, this.now());
+  }
+
+  /**
+   * Nobody has been in the room for EMPTY_ROOM_MS. Every device in the room reports every 3 s.
+   * After a restart nothing is known, so a session counts as seen when the server started.
+   * ponytail: in this process's memory, like the rest of LiveHub; several web instances need it shared.
+   */
+  roomEmpty(sessionId: string) {
+    return this.now() - (this.hub.seen.get(sessionId) ?? this.startedAt) > EMPTY_ROOM_MS;
   }
 
   serverTime() {
@@ -268,6 +288,7 @@ export class LiveService {
    * it changes in a way the host would see; a report that only refreshes it isn't pushed.
    */
   reportHealth(p: Participant, body: z.infer<typeof telemetryBody>) {
+    this.markSeen(p.sessionId);
     const reports = this.hub.health.get(p.sessionId) ?? new Map();
     this.hub.health.set(p.sessionId, reports);
     const before = reports.get(p.id);
