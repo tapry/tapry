@@ -167,7 +167,7 @@ export class StudioService {
   async openAsHost(owner: User, studioId: string): Promise<SessionTicket> {
     const studio = await this.owned(owner, studioId);
     const ticket = await this.db.transaction(async (tx) => {
-      const sessionId = await openSession(tx, studioId, () => this.storageTargetFor(tx, owner.accountId));
+      const sessionId = await openSession(tx, studioId, () => this.storageTargetFor(tx, owner.accountId), (id) => this.live.roomEmpty(id));
       const token = newToken();
       const [existing] = await tx.query<{ id: string }>(
         "UPDATE participants SET token_hash = $3 WHERE session_id = $1 AND user_id = $2 AND role = 'host' RETURNING id",
@@ -183,6 +183,7 @@ export class StudioService {
       }
       return { sessionId, participantId, token, role: "host" as const };
     });
+    this.live.markSeen(ticket.sessionId);
     await this.live.publish(ticket.sessionId);
     return { ...ticket, studio: { name: studio.name, settings: await this.sessionSettings(studio.settings, owner.accountId) } };
   }
@@ -272,8 +273,8 @@ export class StudioService {
         "SELECT id FROM sessions WHERE studio_id = $1 AND status = 'open' FOR UPDATE",
         [studio.id],
       );
-      // Guests can only join once the host has opened the studio.
-      if (!session) throw new ApiError(409, "host_not_here", "The host hasn't opened the studio yet");
+      // Guests can only join once the host has opened the studio (not just left it open).
+      if (!session || this.live.roomEmpty(session.id)) throw new ApiError(409, "host_not_here", "The host hasn't opened the studio yet");
 
       // Counts everyone who ever joined, not who is connected right now: presence comes
       // with the live call. Guests rejoin with their saved token instead of joining again.
@@ -293,6 +294,7 @@ export class StudioService {
       );
       return { sessionId: session.id, participantId, token, role: "guest" as const };
     });
+    this.live.markSeen(ticket.sessionId);
     await this.live.publish(ticket.sessionId);
     return { ...ticket, studio: { name: studio.name, settings } };
   }
@@ -380,12 +382,27 @@ export class StudioService {
   }
 }
 
-async function openSession(tx: Queryable, studioId: string, storageTarget: () => Promise<string | null>): Promise<string> {
+async function openSession(
+  tx: Queryable,
+  studioId: string,
+  storageTarget: () => Promise<string | null>,
+  roomEmpty: (sessionId: string) => boolean,
+): Promise<string> {
   await tx.query("SELECT id FROM studios WHERE id = $1 FOR UPDATE", [studioId]);
   const [open] = await tx.query<{ id: string }>("SELECT id FROM sessions WHERE studio_id = $1 AND status = 'open'", [
     studioId,
   ]);
-  if (open) return open.id;
+  if (open && !roomEmpty(open.id)) return open.id;
+  // Left open with nobody in it (the host forgot End session): end it, so yesterday's guests
+  // aren't in today's room. Never while it records: that one is kept.
+  if (open) {
+    const [ended] = await tx.query<{ id: string }>(
+      `UPDATE sessions SET status = 'ended', ended_at = now() WHERE id = $1
+         AND NOT EXISTS (SELECT 1 FROM recordings WHERE session_id = $1 AND status = 'recording') RETURNING id`,
+      [open.id],
+    );
+    if (!ended) return open.id;
+  }
   const id = newId("ses");
   // Decided once, here: everything this session records lives in that storage for good.
   await tx.query("INSERT INTO sessions (id, studio_id, storage_target_id) VALUES ($1, $2, $3)", [id, studioId, await storageTarget()]);
